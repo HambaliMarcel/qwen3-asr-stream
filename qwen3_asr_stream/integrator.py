@@ -11,7 +11,9 @@ The core stream/client/ui modules are imported as-is. Brain clients connect to
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import queue
 import socket
 import sys
 import threading
@@ -26,7 +28,59 @@ from .ui import LiveTranscript
 
 
 DEFAULT_BUS_PORT = 18765
-COMMIT_SETTLE_SEC = 0.0
+MAX_CLIENTS = 8
+# A client this far behind is dropped. It can reconnect.
+SEND_QUEUE_LINES = 256
+SEND_TIMEOUT_SEC = 2.0
+
+
+def is_loopback(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+class _Client:
+    """One subscriber. Its thread is the only writer on the socket."""
+
+    def __init__(self, conn: socket.socket):
+        self.conn = conn
+        self.lines: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=SEND_QUEUE_LINES)
+        conn.settimeout(SEND_TIMEOUT_SEC)
+        self.thread = threading.Thread(target=self._send, name="asr-bus-send", daemon=True)
+        self.thread.start()
+
+    def _send(self) -> None:
+        try:
+            while True:
+                data = self.lines.get()
+                if data is None:
+                    return
+                self.conn.sendall(data)
+        except OSError:
+            pass
+        finally:
+            self.close()
+
+    def offer(self, data: Optional[bytes]) -> bool:
+        """Queue a line without blocking. False when the client is gone or too slow."""
+        if not self.thread.is_alive():
+            return False
+        try:
+            self.lines.put_nowait(data)
+        except queue.Full:
+            return False
+        return True
+
+    def close(self) -> None:
+        try:
+            self.conn.close()
+        except OSError:
+            pass
 
 
 class JsonlHub:
@@ -34,15 +88,23 @@ class JsonlHub:
         self.host = host
         self.port = port
         self._sock: Optional[socket.socket] = None
-        self._clients: list[socket.socket] = []
+        self._clients: list[_Client] = []
         self._lock = threading.Lock()
         self._alive = False
 
     def start(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.host, self.port))
-        sock.listen(16)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # On Windows SO_REUSEADDR would let a second process take the same port.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((self.host, self.port))
+            sock.listen(16)
+        except OSError:
+            sock.close()
+            raise
         sock.settimeout(0.5)
         self._sock = sock
         self._alive = True
@@ -54,10 +116,11 @@ class JsonlHub:
             clients = list(self._clients)
             self._clients.clear()
         for c in clients:
-            try:
-                c.close()
-            except OSError:
-                pass
+            c.offer(None)
+        for c in clients:
+            # Let a last commit leave before the socket goes.
+            c.thread.join(timeout=0.5)
+            c.close()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -66,29 +129,23 @@ class JsonlHub:
             self._sock = None
 
     def publish(self, payload: dict) -> None:
+        """Never blocks: the decode thread calls this."""
         data = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         with self._lock:
-            clients = list(self._clients)
-        dead: list[socket.socket] = []
-        for c in clients:
-            try:
-                c.sendall(data)
-            except OSError:
-                dead.append(c)
-        if dead:
-            with self._lock:
-                self._clients = [c for c in self._clients if c not in dead]
-            for c in dead:
-                try:
+            keep: list[_Client] = []
+            for c in self._clients:
+                if c.offer(data):
+                    keep.append(c)
+                else:
                     c.close()
-                except OSError:
-                    pass
+            self._clients = keep
 
     def _accept(self) -> None:
-        assert self._sock is not None
+        sock = self._sock  # close() sets self._sock to None
+        assert sock is not None
         while self._alive:
             try:
-                conn, _addr = self._sock.accept()
+                conn, _addr = sock.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -98,7 +155,11 @@ class JsonlHub:
             except OSError:
                 pass
             with self._lock:
-                self._clients.append(conn)
+                self._clients = [c for c in self._clients if c.thread.is_alive()]
+                if len(self._clients) >= MAX_CLIENTS or not self._alive:
+                    conn.close()
+                    continue
+                self._clients.append(_Client(conn))
 
 
 def _event_from_raw(raw: str) -> str:
@@ -263,15 +324,28 @@ def main(argv: list[str] | None = None) -> int:
     own = argparse.ArgumentParser(add_help=False)
     own.add_argument("--bus-host", default="127.0.0.1")
     own.add_argument("--bus-port", type=int, default=DEFAULT_BUS_PORT)
+    own.add_argument(
+        "--allow-lan",
+        action="store_true",
+        help="Allow a non-loopback --bus-host (the bus has no auth)",
+    )
     own.add_argument("--no-ui", action="store_true", help="Publish only; no ASR dashboard")
     own.add_argument("-h", "--help", action="store_true")
     extra, rest = own.parse_known_args(argv)
     if extra.help:
         print("Publish live Qwen3-ASR to a localhost JSONL bus.")
         print("  python -m qwen3_asr_stream.integrator [--bus-port 18765] [--no-ui] [mic flags...]")
+        print("  --bus-host H needs --allow-lan when H is not loopback (the bus has no auth).")
         print()
         print("All `python -m qwen3_asr_stream mic` flags are accepted.")
         return 0
+    if not extra.allow_lan and not is_loopback(extra.bus_host):
+        print(
+            f"error: --bus-host {extra.bus_host} is not loopback and the bus has no auth. "
+            "Add --allow-lan to expose it.",
+            file=sys.stderr,
+        )
+        return 2
 
     mic_args = build_parser().parse_args(["mic", *rest])
     cfg = _apply_cli_overrides(profile_config(mic_args.profile), mic_args)
