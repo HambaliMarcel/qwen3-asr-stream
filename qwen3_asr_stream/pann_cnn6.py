@@ -6,6 +6,7 @@ import hashlib
 import os
 import pickle
 import shutil
+import sys
 import types
 import urllib.request
 from dataclasses import dataclass
@@ -33,6 +34,11 @@ MAX_SEC = 10.0
 # PANNs is a clip-level tagger (trained on ~10 s clips), not a frame VAD.
 # Tag a fixed recent window so cost is constant regardless of utterance length.
 TAG_WINDOW_SEC = 6.0
+# Lowest score for music and singing to be shown at all.
+COMPANION_SCORE = 0.38
+# PANNs speech posteriors for clear speech are about 0.8 to 0.9; anything
+# below ~0.3 is babble or music bleed.
+SPEECH_SCORE = 0.35
 
 # Never show or block on ambient/noise tags.
 IGNORE_LABELS = frozenset(
@@ -58,7 +64,7 @@ IGNORE_LABELS = frozenset(
     }
 )
 
-# Show alongside transcript; never block ASR.
+# Show alongside the transcript.
 COMPANION_LABELS = frozenset(
     {
         "Music",
@@ -80,37 +86,11 @@ COMPANION_LABELS = frozenset(
     }
 )
 
-# May block ASR only when there is no lexical transcript.
-BLOCKING_LABELS = frozenset(
-    {
-        "Cough",
-        "Sneeze",
-        "Throat clearing",
-        "Clapping",
-        "Applause",
-        "Hands",
-        "Finger snapping",
-        "Fart",
-        "Burping, eructation",
-        "Hiccup",
-        "Sniff",
-        "Knock",
-        "Tap",
-        "Bang",
-        "Burst, pop",
-        "Laughter",
-        "Baby laughter",
-        "Giggle",
-    }
-)
-
-
 @dataclass(frozen=True)
 class EventTag:
     label: str
     score: float
     top_labels: tuple[str, ...] = ()
-    blocks_asr: bool = False
     is_companion: bool = False
 
 
@@ -123,14 +103,12 @@ def pann_available() -> bool:
         return False
 
 
-def _cache_dir() -> Path:
+def checkpoint_path() -> Path:
     base = os.environ.get(
         "QWEN_ASR_CACHE",
         os.path.join(os.path.expanduser("~"), ".cache", "qwen3_asr_stream"),
     )
-    path = Path(base) / "panns"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return Path(base) / "panns" / CHECKPOINT_NAME
 
 
 def _checkpoint_ok(path: Path) -> bool:
@@ -144,7 +122,7 @@ def _fetch_checkpoint(path: Path) -> None:
     """Make `path` the pinned checkpoint, downloading it through a .part file."""
     if _checkpoint_ok(path):
         return
-    print(f"Downloading PANNs CNN6 (~24 MB) to {path} ...")
+    print(f"Downloading PANNs CNN6 (~24 MB) to {path} ...", file=sys.stderr)
     part = path.with_name(path.name + ".part")
     with urllib.request.urlopen(CHECKPOINT_URL, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
         with open(part, "wb") as fh:
@@ -236,21 +214,8 @@ def _short_label(name: str) -> str:
 class PannCnn6Tagger:
     """Lazy PANNs CNN6 tagger. Runs on CPU only."""
 
-    def __init__(
-        self,
-        min_score: float = 0.45,
-        block_score: float = 0.55,
-        companion_score: float = 0.38,
-        # PANNs speech posteriors for clear speech are ~0.8-0.9; anything
-        # below ~0.3 is babble/music bleed. 0.18 vetoed blocking constantly.
-        speech_score: float = 0.35,
-        device: str = "cpu",
-    ) -> None:
+    def __init__(self, min_score: float = 0.45) -> None:
         self.min_score = min_score
-        self.block_score = block_score
-        self.companion_score = companion_score
-        self.speech_score = speech_score
-        self.device = device
         self._model = None
         self._labels: tuple[str, ...] = ()
 
@@ -260,7 +225,8 @@ class PannCnn6Tagger:
         from .panns.cnn6_model import Cnn6
         from .panns.labels import AUDIOSET_LABELS
 
-        ckpt_path = _cache_dir() / CHECKPOINT_NAME
+        ckpt_path = checkpoint_path()
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
         _fetch_checkpoint(ckpt_path)
 
         self._labels = AUDIOSET_LABELS
@@ -329,61 +295,24 @@ class PannCnn6Tagger:
             if best_score >= self.min_score:
                 break
 
-        if not best_name or best_score < self.companion_score:
+        if not best_name or best_score < COMPANION_SCORE:
             return None
 
         short = _short_label(best_name)
-        has_speech = speech_score >= self.speech_score
 
-        # Companion events (music/singing) are display-only and never block.
+        # Companion events (music/singing) are shown with the transcript.
         if best_name in COMPANION_LABELS:
-            if best_score < self.companion_score:
-                return None
-            return EventTag(
-                label=short,
-                score=best_score,
-                top_labels=top_labels,
-                blocks_asr=False,
-                is_companion=True,
-            )
+            return EventTag(label=short, score=best_score, top_labels=top_labels, is_companion=True)
 
-        # Speech present: let Qwen decide. A clip tagger must not veto or
+        # Speech present: let Qwen decide. A clip tagger must not
         # relabel real speech (e.g. "[dog] hello world" was pure noise).
-        if has_speech:
+        if speech_score >= SPEECH_SCORE or best_score < self.min_score:
             return None
 
-        if best_name in BLOCKING_LABELS and best_score >= self.block_score:
-            return EventTag(
-                label=short,
-                score=best_score,
-                top_labels=top_labels,
-                blocks_asr=True,
-                is_companion=False,
-            )
-
-        if best_score >= self.min_score:
-            return EventTag(
-                label=short,
-                score=best_score,
-                top_labels=top_labels,
-                blocks_asr=False,
-                is_companion=False,
-            )
-
-        return None
+        return EventTag(label=short, score=best_score, top_labels=top_labels)
 
 
-def get_tagger(
-    min_score: float = 0.45,
-    block_score: float = 0.55,
-    companion_score: float = 0.38,
-    speech_score: float = 0.35,
-) -> Optional[PannCnn6Tagger]:
+def get_tagger(min_score: float = 0.45) -> Optional[PannCnn6Tagger]:
     if not pann_available():
         return None
-    return PannCnn6Tagger(
-        min_score=min_score,
-        block_score=block_score,
-        companion_score=companion_score,
-        speech_score=speech_score,
-    )
+    return PannCnn6Tagger(min_score=min_score)

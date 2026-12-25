@@ -7,7 +7,7 @@ import io
 import pickle
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -63,7 +63,7 @@ class CheckpointTests(unittest.TestCase):
 
     def fetch(self, served: bytes):
         with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(served)) as urlopen:
-            with redirect_stdout(io.StringIO()):
+            with redirect_stderr(io.StringIO()):
                 pann_cnn6._fetch_checkpoint(self.path)
         return urlopen
 

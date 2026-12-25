@@ -30,7 +30,7 @@ def _snap(value: float, step: float = 0.05) -> float:
 
 @dataclass
 class RuntimeTuner:
-    """Adjust streaming knobs from live RTF, utterance shape, and false tags."""
+    """Adjust the streaming settings to the measured decode time and to how the user pauses."""
 
     enabled: bool = True
     locked: set[str] = field(default_factory=set)
@@ -38,18 +38,15 @@ class RuntimeTuner:
     silence_commit_sec: float = 1.50
     silence_hangover_sec: float = 0.45
     refine_on_commit: bool = True
-    sound_gate: bool = True
     sound_model: str = "auto"
     pann_interval_sec: float = 1.5
     hint: str = "auto · warming up"
 
     _rtf: deque = field(default_factory=lambda: deque(maxlen=8))
     _latency_ms: deque = field(default_factory=lambda: deque(maxlen=8))
-    _false_tags: int = 0
     _early_commits: int = 0
     _early_streak: int = 0
     _good_commits: int = 0
-    _clean_since_false: int = 0
     _decode_count: int = 0
 
     @classmethod
@@ -62,8 +59,7 @@ class RuntimeTuner:
             silence_commit_sec=float(cfg.silence_commit_sec),
             silence_hangover_sec=float(getattr(cfg, "silence_hangover_sec", 0.45)),
             refine_on_commit=bool(cfg.refine_on_commit),
-            sound_gate=bool(cfg.sound_gate),
-            sound_model=str(cfg.sound_model or "auto").strip().lower(),
+            sound_model=cfg.sound_model,
             pann_interval_sec=float(cfg.pann_interval_sec),
             hint="auto · warming up" if enabled else "",
         )
@@ -89,14 +85,11 @@ class RuntimeTuner:
     def record_commit(self, utterance_sec: float, silence_sec: float) -> None:
         if not self.enabled:
             return
-        restored = False
         long_enough = utterance_sec >= 1.0
         real_pause = silence_sec >= self.silence_commit_sec + 0.25
         if long_enough and real_pause:
             self._good_commits += 1
             self._early_streak = 0
-            self._clean_since_false += 1
-            restored = self._maybe_restore_tags()
             if (
                 not self._lock("silence_commit_sec")
                 and self._early_commits == 0
@@ -106,7 +99,7 @@ class RuntimeTuner:
                     max(PAUSE_MIN, self.silence_commit_sec - 0.05)
                 )
         if self._rtf:
-            self._retune(allow_tag_promote=not restored)
+            self._retune()
         else:
             self._refresh_hint()
 
@@ -127,42 +120,6 @@ class RuntimeTuner:
             min(0.65, self.silence_hangover_sec + 0.05)
         )
         self._refresh_hint()
-
-    def record_false_tag(self) -> None:
-        """LAST sealed as non-speech, then real speech resumed (true false lock)."""
-        if not self.enabled:
-            return
-        self._false_tags += 1
-        self._clean_since_false = 0
-        if self._false_tags >= 2 and not self._lock("sound_model"):
-            if self.sound_model in ("auto", "pann", "pann_cnn6", "cnn6"):
-                self.sound_model = "heuristic"
-            elif self.sound_model == "heuristic":
-                self.sound_model = "off"
-                if not self._lock("sound_gate"):
-                    self.sound_gate = False
-        if not self._lock("pann_interval_sec"):
-            self.pann_interval_sec = min(4.0, self.pann_interval_sec + 0.5)
-        self._refresh_hint()
-
-    def _maybe_restore_tags(self) -> bool:
-        if self._lock("sound_model") or self._clean_since_false < 4:
-            return False
-        if self._false_tags <= 0:
-            return False
-        if self.sound_model == "off":
-            self.sound_model = "heuristic"
-            if not self._lock("sound_gate"):
-                self.sound_gate = True
-        elif self.sound_model == "heuristic":
-            self.sound_model = "auto"
-        else:
-            return False
-        self._false_tags = max(0, self._false_tags - 1)
-        self._clean_since_false = 0
-        if not self._lock("pann_interval_sec"):
-            self.pann_interval_sec = max(1.5, self.pann_interval_sec - 0.5)
-        return True
 
     def should_refine(
         self,
@@ -206,7 +163,7 @@ class RuntimeTuner:
             return 0.70
         return 1.00
 
-    def _retune(self, allow_tag_promote: bool = True) -> None:
+    def _retune(self) -> None:
         avg_rtf = _mean(self._rtf)
         avg_lat = _mean(self._latency_ms)
         if not self._rtf:
@@ -225,19 +182,9 @@ class RuntimeTuner:
                 self.refine_on_commit = True
 
         if not self._lock("sound_model"):
-            if avg_rtf >= 0.70 and self.sound_model in (
-                "auto",
-                "pann",
-                "pann_cnn6",
-                "cnn6",
-            ):
-                self.sound_model = "heuristic"
-            elif (
-                allow_tag_promote
-                and avg_rtf <= 0.18
-                and self.sound_model == "heuristic"
-                and self._false_tags == 0
-            ):
+            if avg_rtf >= 0.70:
+                self.sound_model = "off"
+            elif avg_rtf <= 0.18:
                 self.sound_model = "auto"
         if not self._lock("pann_interval_sec"):
             if avg_rtf >= 0.45:
@@ -263,8 +210,6 @@ class RuntimeTuner:
             parts.append("no-refine")
         if self.sound_model == "off":
             parts.append("asr-only")
-        elif self.sound_model == "heuristic":
-            parts.append("light-tags")
         if avg_rtf > 0:
             parts.append(f"rtf {avg_rtf:.2f}×")
         elif self._decode_count <= 1:

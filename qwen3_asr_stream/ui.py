@@ -249,7 +249,6 @@ class LiveTranscript:
             st.lid_rounds,
             st.refining,
             getattr(st, "event_label", ""),
-            getattr(st, "non_speech_only", False),
             getattr(st, "adapt_hint", ""),
             tuple(st.utterance_langs),
         ) != getattr(self, "_sig", None)
@@ -263,7 +262,6 @@ class LiveTranscript:
             st.lid_rounds,
             st.refining,
             getattr(st, "event_label", ""),
-            getattr(st, "non_speech_only", False),
             getattr(st, "adapt_hint", ""),
             tuple(st.utterance_langs),
         )
@@ -288,9 +286,6 @@ class LiveTranscript:
         if st.decoding:
             status = f"{YELLOW_B}{BOLD} DECODING {RESET}"
             hint = "model is writing words"
-        elif getattr(st, "non_speech_only", False) and getattr(st, "sound_label", ""):
-            status = f"{MAGENTA}{BOLD} NON-SPEECH {RESET}"
-            hint = f"{st.sound_label} · no speech detected"
         elif st.speaking or st.speech_seen:
             status = f"{GREEN_B}{BOLD} SPEAKING {RESET}"
             ev = getattr(st, "event_label", "")
@@ -315,9 +310,6 @@ class LiveTranscript:
             lang = f"{YELLOW_B}CONFIRM{RESET} {WHITE}{votes}{RESET}"
         elif lid == "guessing":
             lang = f"{YELLOW}LID{RESET} {WHITE}{shown}{RESET}"
-        elif lid == "non-speech":
-            ev = getattr(st, "event_label", "") or getattr(st, "sound_label", "") or "non-bicara"
-            lang = f"{MAGENTA}SOUND{RESET} {WHITE}{ev}{RESET}"
         elif getattr(st, "event_label", ""):
             ev = st.event_label
             lang = f"{MAGENTA}EVENT{RESET} {WHITE}{ev}{RESET}  {CYAN}MIX{RESET} {WHITE}{shown}{RESET}"

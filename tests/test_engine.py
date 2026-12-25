@@ -7,13 +7,12 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr
-from unittest import mock
 
 import numpy as np
 
-from qwen3_asr_stream import stream
 from qwen3_asr_stream.client import DecodeResult, StopDecode
 from qwen3_asr_stream.pann_cnn6 import EventTag
+from qwen3_asr_stream.sound_tags import TagWorker
 from qwen3_asr_stream.stream import StreamConfig, StreamingAsr
 
 SECOND = np.full(16000, 0.05, dtype=np.float32)
@@ -149,7 +148,7 @@ class TagWorkerTests(unittest.TestCase):
         self.assertTrue(collect(asr, lambda: asr.state.event_label == "musik"))
 
     def test_only_the_newest_clip_waits(self):
-        worker = stream._TagWorker()
+        worker = TagWorker()
         tagger = Tagger(None)
         worker.submit(tagger, np.zeros(1), 0)
         deadline = time.time() + 3.0
@@ -175,17 +174,6 @@ class TagWorkerTests(unittest.TestCase):
         self.assertIsNone(asr._init_pann("pann"))
         asr.push(SECOND)
         self.assertEqual(asr.state.text, "we are going home")
-
-
-class SoundGateWindowTests(unittest.TestCase):
-    def test_only_the_last_second_is_analyzed(self):
-        asr = engine(ScriptedClient("we are going home"))
-        with mock.patch.object(stream, "analyze_sound", wraps=stream.analyze_sound) as analyze:
-            for level in (0.01, 0.02, 0.03):
-                asr.push(np.full(16000, level, dtype=np.float32))
-        sizes = [call.args[0].size for call in analyze.call_args_list]
-        self.assertEqual(sizes, [16000, 16000, 16000])
-        self.assertAlmostEqual(float(analyze.call_args.args[0][0]), 0.03, places=6)
 
 
 class VadProbeTests(unittest.TestCase):
