@@ -127,7 +127,11 @@ def resolve_language_name(raw: str) -> str:
 
 
 def strip_asr_markup(text: str) -> tuple[str, str]:
-    """Remove every `language X<asr_text>` leak. Return (last_language, clean_text)."""
+    """Remove the model's language tags. Return (last_language, clean_text).
+
+    A tag is `language X<asr_text>` anywhere, or a bare `language X` at the
+    start. The same words later in a sentence are speech and stay.
+    """
     if not text:
         return "", ""
     s = str(text)
@@ -137,7 +141,9 @@ def strip_asr_markup(text: str) -> tuple[str, str]:
         token = match.group(1)
         named = resolve_language_name(token)
         tagged = "<asr_text>" in match.group(0).lower()
-        if token.lower() == "none" or named or tagged:
+        # Leading: nothing but other tags before it.
+        leading = not _LANG_ANY_RE.sub("", match.string[: match.start()]).strip()
+        if tagged or (leading and (named or token.lower() == "none")):
             if named:
                 langs.append(named)
             return " "
@@ -145,7 +151,6 @@ def strip_asr_markup(text: str) -> tuple[str, str]:
 
     s = _LANG_ANY_RE.sub(_take, s)
     s = _BARE_TAG_RE.sub("", s)
-    s = _LANG_NONE_RE.sub(" ", s)
     s = re.sub(r"[ \t]{2,}", " ", s)
     s = re.sub(r"\s+,", ",", s)
     lang = langs[-1] if langs else ""

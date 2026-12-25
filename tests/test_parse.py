@@ -52,6 +52,12 @@ class MarkupAndSpeechTests(unittest.TestCase):
         self.assertEqual(lang, "Cantonese")
         self.assertEqual(text, "唔該")
 
+    def test_language_words_inside_speech_are_kept(self):
+        for line in ("belajar language Indonesian dong", "the language none of us speak"):
+            self.assertEqual(strip_asr_markup(line), ("", line))
+        self.assertEqual(strip_asr_markup("language None language None"), ("", ""))
+        self.assertEqual(strip_asr_markup("halo language English<asr_text> there"), ("English", "halo there"))
+
     def test_short_cantonese_is_speech(self):
         self.assertIsNone(classify_sound_event_text("唔該"))
         self.assertTrue(has_lexical_speech("唔該"))
