@@ -1,12 +1,9 @@
-# Independent Q8_0 vs bf16 ASR bench
+# Compare two versions of the model
 
-Compares `Qwen3-ASR-1.7B-Q8_0.gguf` and `Qwen3-ASR-1.7B-bf16.gguf` on the same clips.
-
-Does **not** change production `start-all.ps1`, port 9999, port 8080, or live mix flags. It spins a throwaway llama-server on **19999**, one quant at a time, then kills that process only.
+Runs the same clips through `Qwen3-ASR-1.7B-Q8_0.gguf` and `Qwen3-ASR-1.7B-bf16.gguf`, one after the other, on its own llama-server at port 19999. A server on the usual port is left alone.
 
 ```powershell
-cd C:\Users\marce\Projects\qwen3-asr-stream\bench\quant
-python run_quant_bench.py
+python bench\quant\run_quant_bench.py
 ```
 
-Outputs `results/compare.json` and `results/compare.md`.
+`config.json` holds the paths of llama.cpp and the models. The clips are downloaded on the first run. The results are written to `bench\quant\results\compare.md` and `compare.json`.
