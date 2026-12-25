@@ -58,7 +58,6 @@ class ImmediateCommitTests(unittest.TestCase):
             event_score = 0.9
             event_top = ("crowing",)
             event_is_companion = True
-            non_speech_only = False
             sound_label = "crowing"
             refining = False
 
@@ -85,7 +84,6 @@ class ImmediateCommitTests(unittest.TestCase):
             event_score = 0.8
             event_top = ("typing",)
             event_is_companion = True
-            non_speech_only = True
             sound_label = "typing"
             refining = False
 
