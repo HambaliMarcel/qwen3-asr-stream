@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import io
+import os
 import queue
+import shutil
+import subprocess
 import threading
 import wave
 from math import gcd
@@ -128,8 +131,35 @@ def load_wav_file(path: str) -> np.ndarray:
     return resample_16k(x, sr)
 
 
+def load_audio(path: str) -> np.ndarray:
+    """16 kHz mono from a PCM WAV file, or from any audio or video file through ffmpeg."""
+    name = os.path.basename(path)
+    ffmpeg = shutil.which("ffmpeg")
+    if path.lower().endswith(".wav"):
+        try:
+            return load_wav_file(path)
+        except (wave.Error, ValueError, EOFError) as e:
+            if not ffmpeg:
+                raise ValueError(
+                    f"{name}: this is not a plain PCM WAV ({e}). Install ffmpeg and put it on PATH to read it."
+                ) from e
+    if not ffmpeg:
+        raise ValueError(
+            f"{name}: only WAV files can be read without ffmpeg. Install ffmpeg and put it on PATH."
+        )
+    done = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", path, "-vn"]
+        + ["-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "pipe:1"],
+        capture_output=True,
+    )
+    if done.returncode:
+        reason = done.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        raise ValueError(f"{name}: ffmpeg could not read it: {reason[-1] if reason else 'unknown error'}")
+    return np.frombuffer(done.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 class MicStream:
-    """WASAPI/shared-mode capture into a lock-free PCM queue, always 16 kHz mono."""
+    """Shared-mode capture into a bounded PCM queue, always 16 kHz mono."""
 
     def __init__(self, device: Optional[int] = None, block_ms: int = 20):
         self.device = device
@@ -139,7 +169,7 @@ class MicStream:
         self._in_sr = SAMPLE_RATE
         self._resampler: Optional[StreamResampler] = None
         self._lock = threading.Lock()
-        self._dropped = 0
+        self._lost = 0
 
     def start(self) -> None:
         import sounddevice as sd
@@ -158,18 +188,7 @@ class MicStream:
         blocksize = max(64, int(self._in_sr * self.block_ms / 1000.0))
 
         def callback(indata, frames, time_info, status):  # noqa: ARG001
-            x = np.asarray(indata[:, 0] if indata.ndim > 1 else indata, dtype=np.float32).copy()
-            try:
-                self._q.put_nowait(x)
-            except queue.Full:
-                try:
-                    self._q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self._q.put_nowait(x)
-                except queue.Full:
-                    self._dropped += 1
+            self._enqueue(np.asarray(indata[:, 0] if indata.ndim > 1 else indata, dtype=np.float32).copy())
 
         self._stream = sd.InputStream(
             device=device,
@@ -182,6 +201,20 @@ class MicStream:
         )
         self._stream.start()
 
+    def _enqueue(self, block: np.ndarray) -> None:
+        """Called by the capture thread. When full, the oldest block makes room."""
+        while True:
+            try:
+                self._q.put_nowait(block)
+                return
+            except queue.Full:
+                try:
+                    oldest = self._q.get_nowait()
+                except queue.Empty:
+                    continue
+                with self._lock:
+                    self._lost += oldest.size
+
     def _to_16k(self, block: np.ndarray) -> np.ndarray:
         return block if self._resampler is None else self._resampler.push(block)
 
@@ -192,16 +225,11 @@ class MicStream:
             return np.zeros((0,), dtype=np.float32)
         return self._to_16k(block)
 
-    def drain(self) -> np.ndarray:
-        chunks: list[np.ndarray] = []
-        while True:
-            try:
-                chunks.append(self._q.get_nowait())
-            except queue.Empty:
-                break
-        if not chunks:
-            return np.zeros((0,), dtype=np.float32)
-        return self._to_16k(np.concatenate(chunks, axis=0))
+    def take_lost(self) -> float:
+        """Seconds of audio thrown away since the last call, because reading fell behind."""
+        with self._lock:
+            lost, self._lost = self._lost, 0
+        return lost / float(self._in_sr)
 
     def stop(self) -> None:
         if self._stream is not None:
@@ -226,7 +254,8 @@ def list_input_devices() -> list[tuple[int, str, int]]:
     for i, dev in enumerate(sd.query_devices()):
         if int(dev.get("max_input_channels") or 0) <= 0:
             continue
-        name = str(dev.get("name") or f"device-{i}")
+        # Some Windows drivers put line breaks in the name.
+        name = " ".join(str(dev.get("name") or f"device-{i}").split())
         sr = int(dev.get("default_samplerate") or 0)
         out.append((i, name, sr))
     return out
