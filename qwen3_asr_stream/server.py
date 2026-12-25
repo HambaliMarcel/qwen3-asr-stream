@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,10 +13,10 @@ from .client import LlamaAsrClient, LlamaServerError
 
 DEFAULT_LLAMA_DIR = Path(r"C:\AI\llama.cpp")
 DEFAULT_MODELS_DIR = Path(r"C:\AI\models")
-# Q4_K_M: same VRAM class as Q4_0, far fewer decoder loops on sung input.
-DEFAULT_MODEL = "Qwen3-ASR-1.7B-Q4_K_M.gguf"
-FALLBACK_MODEL = "Qwen3-ASR-1.7B-Q4_0.gguf"
-DEFAULT_MMPROJ = "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf"
+MODEL_PAGE = "https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF"
+# The first one that exists is used. Q4_0 gets stuck in repeats on singing.
+MODELS = ("Qwen3-ASR-1.7B-Q4_K_M.gguf", "Qwen3-ASR-1.7B-Q8_0.gguf", "Qwen3-ASR-1.7B-Q4_0.gguf")
+PROJECTORS = ("mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",)
 DEFAULT_PORT = 9999
 
 
@@ -24,32 +25,34 @@ def _env_path(name: str, fallback: Path) -> Path:
     return Path(v) if v else fallback
 
 
+def _find(named: Optional[str], folder: Path, known: tuple[str, ...]) -> Path:
+    """The file somebody named, also looked up in the models folder, or the first known one there."""
+    if named:
+        path = Path(named)
+        if not path.is_file() and (folder / path.name).is_file():
+            path = folder / path.name
+        return path.absolute()
+    files = [folder / name for name in known]
+    return next((f for f in files if f.is_file()), files[0]).absolute()
+
+
 def resolve_paths(
     llama_server: Optional[str] = None,
     model: Optional[str] = None,
     mmproj: Optional[str] = None,
 ) -> tuple[Path, Path, Path]:
+    """The program, the model and the projector. Absolute, because the server gets its own folder."""
     exe = Path(llama_server) if llama_server else _env_path("LLAMA_SERVER", DEFAULT_LLAMA_DIR / "llama-server.exe")
     if exe.is_dir():
         exe = exe / "llama-server.exe"
-    models = _env_path("QWEN_ASR_MODELS_DIR", DEFAULT_MODELS_DIR)
-    default_p = models / DEFAULT_MODEL
-    fell_back = not default_p.is_file() and (models / FALLBACK_MODEL).is_file()
-    if fell_back:
-        default_p = models / FALLBACK_MODEL
-        if not (model or os.environ.get("QWEN_ASR_MODEL")):
-            print(f"{DEFAULT_MODEL} not found, using {FALLBACK_MODEL} (loops more on sung input).", file=sys.stderr)
-    model_p = Path(model) if model else Path(os.environ.get("QWEN_ASR_MODEL") or default_p)
-    mmproj_p = Path(mmproj) if mmproj else Path(os.environ.get("QWEN_ASR_MMPROJ") or (models / DEFAULT_MMPROJ))
-    if not model_p.is_file() and (models / model_p.name).is_file():
-        model_p = models / model_p.name
-    if model_p.name == "qwen3-asr-1.7b-q4_0.gguf" and default_p.is_file():
-        # cstr's GGUF is a CrispASR arch (`qwen3asr`) llama.cpp cannot load.
-        print(f"{model_p.name} is CrispASR-only, using {default_p.name}.", file=sys.stderr)
-        model_p = default_p
-    if not mmproj_p.is_file() and (models / mmproj_p.name).is_file():
-        mmproj_p = models / mmproj_p.name
-    return exe, model_p, mmproj_p
+    if not (llama_server or os.environ.get("LLAMA_SERVER")) and not exe.is_file():
+        exe = Path(shutil.which("llama-server") or exe)
+    folder = _env_path("QWEN_ASR_MODELS_DIR", DEFAULT_MODELS_DIR)
+    return (
+        exe.absolute(),
+        _find(model or os.environ.get("QWEN_ASR_MODEL"), folder, MODELS),
+        _find(mmproj or os.environ.get("QWEN_ASR_MMPROJ"), folder, PROJECTORS),
+    )
 
 
 def build_server_cmd(
@@ -63,11 +66,13 @@ def build_server_cmd(
 ) -> list[str]:
     exe, model_p, mmproj_p = resolve_paths(llama_server, model, mmproj)
     if not exe.is_file():
-        raise FileNotFoundError(f"llama-server not found: {exe}")
+        raise FileNotFoundError(f"llama-server not found: {exe}. Set LLAMA_SERVER or --llama-server.")
     if not model_p.is_file():
-        raise FileNotFoundError(f"ASR model not found: {model_p}")
+        raise FileNotFoundError(f"Model not found: {model_p}. Set QWEN_ASR_MODEL or --model, or get it from {MODEL_PAGE}")
     if not mmproj_p.is_file():
-        raise FileNotFoundError(f"mmproj not found: {mmproj_p}")
+        raise FileNotFoundError(
+            f"Projector not found: {mmproj_p}. Set QWEN_ASR_MMPROJ or --mmproj, or get it from {MODEL_PAGE}"
+        )
 
     cmd = [
         str(exe),

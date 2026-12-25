@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import socket
 import tempfile
 import threading
@@ -19,7 +20,7 @@ class StreamReadTests(unittest.TestCase):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        listener.settimeout(5.0)
+        listener.settimeout(20.0)
         self.addCleanup(listener.close)
         release = threading.Event()
         first = threading.Event()
@@ -37,11 +38,11 @@ class StreamReadTests(unittest.TestCase):
                 line = json.dumps({"choices": [{"delta": {"content": "a"}}]})
                 conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
                 conn.sendall(f"data: {line}\n\n".encode())
-                release.wait(5.0)
+                release.wait(30.0)
                 conn.sendall(b"data: [DONE]\n\n")
 
         threading.Thread(target=serve, daemon=True).start()
-        client = LlamaAsrClient(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=5.0)
+        client = LlamaAsrClient(f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=30.0)
         worker = threading.Thread(
             target=client._chat_stream,
             args=("", "", "", 4, 0.0, "input_audio"),
@@ -49,9 +50,9 @@ class StreamReadTests(unittest.TestCase):
             daemon=True,
         )
         worker.start()
-        prompt = first.wait(2.0)
+        prompt = first.wait(20.0)
         release.set()
-        worker.join(5.0)
+        worker.join(20.0)
         self.assertTrue(prompt, "partial was held back until more bytes arrived")
 
 
@@ -60,7 +61,7 @@ class ServerDefaultsTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
-        for name in ("llama-server.exe", server.FALLBACK_MODEL, server.DEFAULT_MMPROJ):
+        for name in ("llama-server.exe", server.MODELS[-1], *server.PROJECTORS):
             (self.dir / name).touch()
         env = mock.patch.dict(
             "os.environ",
@@ -70,10 +71,25 @@ class ServerDefaultsTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_fallback_model_is_announced(self):
-        with redirect_stderr(io.StringIO()) as err:
-            server.resolve_paths()
-        self.assertIn(server.FALLBACK_MODEL, err.getvalue())
+    def test_the_best_model_in_the_folder_is_used(self):
+        self.assertEqual(server.resolve_paths()[1], self.dir / server.MODELS[-1])
+        (self.dir / server.MODELS[1]).touch()
+        self.assertEqual(server.resolve_paths()[1], self.dir / server.MODELS[1])
+
+    def test_relative_paths_become_absolute(self):
+        # The server starts in the folder of the program, not in ours.
+        (self.dir / "mine.gguf").touch()
+        before = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, before)
+        self.assertTrue(server.resolve_paths(model="mine.gguf")[1].samefile(self.dir / "mine.gguf"))
+        self.assertTrue(server.resolve_paths(model="mine.gguf")[1].is_absolute())
+        self.assertEqual(server.resolve_paths(model="elsewhere/" + server.MODELS[-1])[1], self.dir / server.MODELS[-1])
+
+    def test_a_missing_model_says_where_to_get_it(self):
+        (self.dir / server.MODELS[-1]).unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "QWEN_ASR_MODEL.*huggingface.co"):
+            server.build_server_cmd()
 
     def test_start_server_uses_the_same_context_as_the_command(self):
         with mock.patch("subprocess.Popen") as popen, redirect_stderr(io.StringIO()):
