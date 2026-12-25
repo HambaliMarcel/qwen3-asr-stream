@@ -86,6 +86,15 @@ class LlamaAsrClient:
         except Exception:
             return False
 
+    def props(self) -> dict:
+        """What the running server says about itself; empty if it does not say."""
+        try:
+            _, body = self._request("/props", method="GET", timeout=3.0)
+            data = json.loads(body.decode("utf-8"))
+        except (LlamaServerError, OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def wait_until_ready(self, timeout: float = 180.0) -> None:
         deadline = time.time() + timeout
         last = ""
