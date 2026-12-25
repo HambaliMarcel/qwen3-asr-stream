@@ -1,3 +1,3 @@
-"""Local streaming STT for Qwen3-ASR via llama.cpp."""
+"""Live speech to text on your own PC with Qwen3-ASR and llama.cpp."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"

@@ -1,7 +1,7 @@
 [project]
 name = "qwen3-asr-stream"
-version = "1.0.0"
-description = "Local streaming STT for Qwen3-ASR via llama.cpp."
+version = "1.1.0"
+description = "Live speech to text on your own PC with Qwen3-ASR and llama.cpp."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["numpy>=2.3", "sounddevice>=0.5.6"]
