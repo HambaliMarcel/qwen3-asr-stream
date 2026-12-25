@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,14 +34,18 @@ def resolve_paths(
         exe = exe / "llama-server.exe"
     models = _env_path("QWEN_ASR_MODELS_DIR", DEFAULT_MODELS_DIR)
     default_p = models / DEFAULT_MODEL
-    if not default_p.is_file() and (models / FALLBACK_MODEL).is_file():
+    fell_back = not default_p.is_file() and (models / FALLBACK_MODEL).is_file()
+    if fell_back:
         default_p = models / FALLBACK_MODEL
+        if not (model or os.environ.get("QWEN_ASR_MODEL")):
+            print(f"{DEFAULT_MODEL} not found, using {FALLBACK_MODEL} (loops more on sung input).", file=sys.stderr)
     model_p = Path(model) if model else Path(os.environ.get("QWEN_ASR_MODEL") or default_p)
     mmproj_p = Path(mmproj) if mmproj else Path(os.environ.get("QWEN_ASR_MMPROJ") or (models / DEFAULT_MMPROJ))
     if not model_p.is_file() and (models / model_p.name).is_file():
         model_p = models / model_p.name
     if model_p.name == "qwen3-asr-1.7b-q4_0.gguf" and default_p.is_file():
         # cstr's GGUF is a CrispASR arch (`qwen3asr`) llama.cpp cannot load.
+        print(f"{model_p.name} is CrispASR-only, using {default_p.name}.", file=sys.stderr)
         model_p = default_p
     if not mmproj_p.is_file() and (models / mmproj_p.name).is_file():
         mmproj_p = models / mmproj_p.name
@@ -124,7 +127,7 @@ def start_server(
     model: Optional[str] = None,
     mmproj: Optional[str] = None,
     ngl: int = 99,
-    ctx: int = 4096,
+    ctx: int = 1536,
     extra: Optional[list[str]] = None,
     new_console: bool = True,
 ) -> subprocess.Popen:
@@ -159,7 +162,3 @@ def ensure_server(
     proc = start_server(**launch_kw)
     client.wait_until_ready(timeout=240.0)
     return proc
-
-
-def which_or(path: str) -> Optional[str]:
-    return shutil.which(path)

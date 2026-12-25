@@ -142,7 +142,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
         new_console=not args.same_console,
     )
     if args.same_console:
-        return int(proc.wait() or 0)
+        try:
+            return int(proc.wait() or 0)
+        except KeyboardInterrupt:
+            proc.terminate()
+            return 0
     url = _url(args.host, args.port)
     LlamaAsrClient(url).wait_until_ready(timeout=240.0)
     print(f"Ready at {url}  (PID {proc.pid})")
