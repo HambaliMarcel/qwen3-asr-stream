@@ -12,6 +12,7 @@ Official references
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections import Counter
@@ -43,6 +44,8 @@ MID_CUT_GAP_SEC = 0.15
 # A window that has produced no words yet (beat intro, hush the VAD let
 # through) is trimmed to this much audio so `language None` can never lock it.
 IDLE_TRIM_SEC = 1.0
+# The sound gate looks at the newest audio only, so its cost does not grow.
+SOUND_GATE_SEC = 1.0
 # Live hops only write the new tail after the prefill, so they never need a
 # long budget. A runaway loop is what used to fill 150+ tokens per hop.
 LIVE_MAX_TOKENS_CAP = 128
@@ -68,7 +71,7 @@ from .parse import (
     strip_event_prefix,
 )
 from .adaptive import RuntimeTuner
-from .sound_gate import SoundHint, analyze as analyze_sound, should_skip_asr
+from .sound_gate import SoundHint, analyze as analyze_sound
 from .vad import EnergyVAD
 
 
@@ -247,7 +250,8 @@ class StreamState:
     event_is_companion: bool = False
     event_updated_at: float = 0.0
     pann_last_sec: float = 0.0
-    pann_cached: object = None
+    # Last background failure, shown in the dashboard.
+    notice: str = ""
     adapt_hint: str = ""
     tune_hop_sec: float = 0.0
     tune_pause_sec: float = 0.0
@@ -267,6 +271,45 @@ class StreamState:
         return None
 
 
+class _TagWorker:
+    """Runs PANNs off the mic thread. Only the newest submitted clip is tagged."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._job: Optional[tuple] = None
+        self._done: Optional[tuple] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def submit(self, tagger, audio: np.ndarray, utterance_id: int) -> None:
+        with self._cond:
+            self._job = (tagger, audio, utterance_id)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="asr-pann", daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def take(self) -> Optional[tuple]:
+        """(utterance_id, tag, error) of the newest finished clip, once."""
+        with self._cond:
+            done, self._done = self._done, None
+            return done
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._job is None:
+                    self._cond.wait()
+                tagger, audio, utterance_id = self._job
+                self._job = None
+            tag, error = None, None
+            try:
+                tag = tagger.tag(audio)
+            except Exception as e:
+                error = e
+            with self._cond:
+                self._done = (utterance_id, tag, error)
+
+
 class StreamingAsr:
     def __init__(self, client: LlamaAsrClient, cfg: StreamConfig, on_update: Optional[OnUpdate] = None):
         self.client = client
@@ -276,6 +319,10 @@ class StreamingAsr:
         self.vad = EnergyVAD() if cfg.vad else None
         self._pann = None
         self._pann_ready = None
+        self._pann_failed = False
+        self._tag_worker = _TagWorker()
+        # One on_update at a time: the seal thread emits too.
+        self._emit_lock = threading.RLock()
         self._refine_gen = 0
         self._refine_thread: Optional[threading.Thread] = None
         self._last_commit_at = 0.0
@@ -338,7 +385,6 @@ class StreamingAsr:
         st.event_is_companion = False
         st.event_updated_at = 0.0
         st.pann_last_sec = 0.0
-        st.pann_cached = None
         st.speech_seen = tail.size > 0
         st.silence_sec = 0.0
         st.silence_flushed = False
@@ -392,6 +438,7 @@ class StreamingAsr:
         if x.size == 0:
             return
         st = self.state
+        self._collect_tag()
         st.level = (
             float(self.vad.rms(x))
             if self.vad is not None
@@ -496,19 +543,19 @@ class StreamingAsr:
         if min_words and len(seg.split()) < min_words:
             seg = ""
         if has_lexical_speech(seg):
-            if self._seal_alive():
-                # An older seal must not paint its paragraph over this one.
-                self._refine_gen += 1
-            st.committed = join_segments(st.committed, seg)
-            st.finalized = self._with_event(st.committed)
-            st.segments += 1
+            with self._emit_lock:
+                if self._seal_alive():
+                    # An older seal must not paint its paragraph over this one.
+                    self._refine_gen += 1
+                st.committed = join_segments(st.committed, seg)
+                st.finalized = self._with_event(st.committed)
+                st.segments += 1
         st.audio_accum = np.zeros((0,), dtype=np.float32)
         st.raw_decoded = ""
         st.text = ""
         st.unfixed = ""
         st.chunk_id = 0
         st.window_lang = ""
-        st.pann_cached = None
         st.pann_last_sec = 0.0
         self._emit()
 
@@ -523,26 +570,6 @@ class StreamingAsr:
             return
         self._consume_chunk(chunk, allow_short=True)
 
-    def finish(self) -> StreamState:
-        self._absorb_buffer()
-        return self.state
-
-    def _absorb_buffer(self) -> bool:
-        """Move leftover PCM into the utterance without a blocking GPU decode."""
-        st = self.state
-        if st.buffer.size == 0:
-            return False
-        if st.audio_accum.size:
-            st.audio_accum = np.concatenate([st.audio_accum, st.buffer], axis=0)
-        else:
-            st.audio_accum = st.buffer
-        st.buffer = np.zeros((0,), dtype=np.float32)
-        return True
-
-    def _buffer_has_speech(self) -> bool:
-        """True when the leftover buffer holds real speech energy, not just silence."""
-        return self._buffer_has_speech_in(self.state.buffer)
-
     def _buffer_has_speech_in(self, buf: np.ndarray) -> bool:
         n = buf.size
         if n < int(TAIL_MIN_SEC * SAMPLE_RATE):
@@ -554,12 +581,9 @@ class StreamingAsr:
         if rms < TAIL_MIN_RMS:
             return False
         if self.vad is not None:
-            try:
-                if not self.vad.is_speech(tail):
-                    # One VAD frame can miss soft endings; fall back to RMS.
-                    return rms >= TAIL_MIN_RMS * 2.0
-            except Exception:
-                pass
+            if not self.vad.would_be_speech(tail):
+                # One VAD frame can miss soft endings; fall back to RMS.
+                return rms >= TAIL_MIN_RMS * 2.0
         return True
 
     def join_refine(self, timeout: float = 6.0) -> str:
@@ -591,17 +615,18 @@ class StreamingAsr:
             st.refining = False
             self._emit()
             return ""
-        st.finalized = draft
-        st.refining = False
-        self._emit()
+        with self._emit_lock:
+            if self._seal_alive():
+                # Older seal still in flight: it must not paint over this LAST.
+                self._refine_gen += 1
+            st.finalized = draft
+            st.refining = False
+            self._emit()
         utterance_sec = st.audio_accum.size / float(SAMPLE_RATE)
         self._tuner.record_commit(utterance_sec, st.silence_sec)
         self._last_commit_at = time.monotonic()
         self._last_commit_silence = float(st.silence_sec)
         min_n = int(self.cfg.min_audio_sec * SAMPLE_RATE)
-        if self._seal_alive():
-            # Older seal still in flight — it must not paint over this LAST.
-            self._refine_gen += 1
         if (
             has_lexical_speech(seg)
             and self._tuner.should_refine(utterance_sec, seg, has_tail=False)
@@ -642,13 +667,15 @@ class StreamingAsr:
         def run() -> None:
             try:
                 sealed = self._refine_audio_snapshot(audio, seg, gen, paint)
-            except Exception:
+            except Exception as e:
                 sealed = seg
-            if gen != self._refine_gen:
-                return
-            paint(sealed or seg)
-            self.state.refining = False
-            self._emit()
+                self._note_error("LAST seal failed", e)
+            with self._emit_lock:
+                if gen != self._refine_gen:
+                    return
+                paint(sealed or seg)
+                self.state.refining = False
+                self._emit()
 
         self._refine_thread = threading.Thread(target=run, daemon=True)
         self._refine_thread.start()
@@ -676,8 +703,10 @@ class StreamingAsr:
             dw, cw = body.split(), clean.split()
             if len(cw) < max(4, int(len(dw) * 0.72)):
                 return
-            paint(clean)
-            self._emit()
+            with self._emit_lock:
+                if gen == self._refine_gen:
+                    paint(clean)
+                    self._emit()
 
         result = self.client.transcribe(
             audio,
@@ -698,31 +727,6 @@ class StreamingAsr:
             return clean
         return seg
 
-    def _block_label_stateless(
-        self,
-        audio: np.ndarray,
-        text: str,
-        hint: Optional[SoundHint],
-    ) -> Optional[str]:
-        if has_lexical_speech(text):
-            return None
-        onom = classify_sound_event_text(text)
-        if onom:
-            return onom
-        if self._pann is not None:
-            tag = self._pann.tag(audio)
-            if tag is not None and tag.blocks_asr:
-                return tag.label
-        if not self._live_sound_gate() or hint is None:
-            return None
-        if (
-            should_skip_asr(hint, max(self.cfg.sound_gate_min_conf, 0.78))
-            and not hint.is_speech
-            and hint.category in ("impulse", "burst", "noise")
-        ):
-            return hint.label or "suara non-bicara"
-        return None
-
     def _effective_sound_model(self) -> str:
         if self._tuner.enabled and "sound_model" not in self._tuner.locked:
             return self._tuner.sound_model
@@ -738,7 +742,7 @@ class StreamingAsr:
 
     def _init_pann(self, mode: Optional[str] = None):
         mode = (mode or self._effective_sound_model()).strip().lower()
-        if not self._live_sound_gate() or mode in ("off", "heuristic"):
+        if self._pann_failed or not self._live_sound_gate() or mode in ("off", "heuristic"):
             return None
         from .pann_cnn6 import get_tagger, pann_available
 
@@ -766,48 +770,53 @@ class StreamingAsr:
         st = self.state
         return bool(st.event_label) and (time.monotonic() - st.event_updated_at) < EVENT_TTL_SEC
 
-    def _maybe_pann_tag(self, audio: np.ndarray):
-        if self._pann is None:
-            return None
-        st = self.state
-        sec = audio.size / float(SAMPLE_RATE)
-        if sec < 0.8:
-            return None
-        # Wall-clock throttle: the old audio-growth check re-ran inference on
-        # every hop once the utterance grew, serialising a CNN forward pass
-        # into the 400 ms hot path. PANNs is a slow clip tagger; 1.5 s cadence
-        # is plenty for display tags.
-        now = time.monotonic()
-        if st.pann_cached is not None and (now - st.pann_last_sec) < self._pann_interval():
-            return st.pann_cached
-        tag = self._pann.tag(audio)
-        st.pann_last_sec = now
-        st.pann_cached = tag
-        if tag is not None:
-            st.event_label = tag.label
-            st.event_score = tag.score
-            st.event_top = tag.top_labels
-            st.event_is_companion = bool(tag.is_companion)
-            st.event_updated_at = now
-        elif not self._event_fresh():
-            # No event detected and the previous tag expired: clear it so a
-            # stale "[musik]" doesn't stick to unrelated speech forever.
-            st.event_label = ""
-            st.event_score = 0.0
-            st.event_top = ()
-            st.event_is_companion = False
-        return tag
-
     def _refresh_event_tag(self, audio: np.ndarray) -> None:
-        tag = self._maybe_pann_tag(audio)
-        if tag is None or not tag.label:
+        """Hand the newest audio to the tag worker. _collect_tag applies the result."""
+        if self._pann is None or audio.size < int(0.8 * SAMPLE_RATE):
             return
         st = self.state
+        now = time.monotonic()
+        # PANNs is a slow clip tagger; 1.5 s cadence is plenty for display tags.
+        if st.pann_last_sec and (now - st.pann_last_sec) < self._pann_interval():
+            return
+        st.pann_last_sec = now
+        self._tag_worker.submit(self._pann, audio[-int(6.0 * SAMPLE_RATE) :].copy(), st.utterance_id)
+
+    def _collect_tag(self) -> None:
+        done = self._tag_worker.take()
+        if done is None:
+            return
+        utterance_id, tag, error = done
+        st = self.state
+        if error is not None:
+            # Sound tags are optional: drop them and keep transcribing.
+            self._pann_failed = True
+            self._pann = self._pann_ready = None
+            self._note_error("sound tags off", error)
+            self._emit()
+            return
+        if utterance_id != st.utterance_id:
+            return
+        if tag is None or not tag.label:
+            if not self._event_fresh():
+                # Expired: a stale "[musik]" must not stick to unrelated speech.
+                st.event_label = ""
+                st.event_score = 0.0
+                st.event_top = ()
+                st.event_is_companion = False
+            return
         st.event_label = tag.label
         st.event_score = tag.score
         st.event_top = tag.top_labels
         st.event_is_companion = bool(tag.is_companion)
         st.event_updated_at = time.monotonic()
+        if st.speech_seen and not has_lexical_speech(strip_event_prefix(st.unfixed or st.text or "")):
+            st.unfixed = f"[{tag.label}]"
+        self._emit()
+
+    def _note_error(self, what: str, error: Exception) -> None:
+        self.state.notice = f"{what}: {type(error).__name__}: {error}"[:200]
+        sys.stderr.write(f"{self.state.notice}\n")
 
     def _with_event(self, text: str) -> str:
         st = self.state
@@ -826,36 +835,6 @@ class StreamingAsr:
         if st.event_label and self._event_fresh():
             return f"[{st.event_label}]"
         return text
-
-    def _should_block_refine_only(
-        self,
-        audio: np.ndarray,
-        text: str,
-        hint: Optional[SoundHint],
-    ) -> Optional[str]:
-        """LAST/refine only: block when evidence is strong, never on live hops."""
-        if has_lexical_speech(text):
-            return None
-        onom = classify_sound_event_text(text)
-        if onom:
-            return onom
-        tag = self._maybe_pann_tag(audio)
-        if tag is not None and tag.blocks_asr:
-            return tag.label
-        if not self._live_sound_gate():
-            return None
-        if hint is None:
-            hint = analyze_sound(audio)
-        # Heuristic alone is too noisy on mic speech; require high confidence
-        # and no speech-like energy before sealing LAST.
-        if (
-            should_skip_asr(hint, max(self.cfg.sound_gate_min_conf, 0.78))
-            and not hint.is_speech
-            and hint.category in ("impulse", "burst", "noise")
-            and not has_lexical_speech(text)
-        ):
-            return hint.label or "suara non-bicara"
-        return None
 
     def _seal_non_speech(self, label: str, *, live: bool = False) -> str:
         st = self.state
@@ -924,7 +903,7 @@ class StreamingAsr:
 
         audio = st.audio_accum
         if self._live_sound_gate():
-            st.sound_hint = analyze_sound(audio)
+            st.sound_hint = analyze_sound(audio[-int(SOUND_GATE_SEC * SAMPLE_RATE) :])
         min_n = int(self.cfg.min_audio_sec * SAMPLE_RATE)
         if audio.size < min_n:
             if not allow_short:
@@ -1053,8 +1032,7 @@ class StreamingAsr:
         st.chunk_id += 1
         self._tuner.record_decode(result)
         self._sync_pann_model()
-        # PANNs after ASR so tagging never blocks the live decode path.
-        if st.chunk_id % 2 == 0 and self._pann is not None:
+        if st.chunk_id % 2 == 0:
             self._refresh_event_tag(audio)
         hard_cut = self.cfg.max_audio_sec if self.cfg.max_audio_sec > 0 else HARD_CUT_SEC
         if st.audio_accum.size >= int(hard_cut * SAMPLE_RATE):
@@ -1136,9 +1114,10 @@ class StreamingAsr:
             self.state.languages_seen.append(lang)
 
     def _emit(self) -> None:
-        st = self.state
-        st.tune_hop_sec = self._live_hop()
-        st.tune_pause_sec = self._live_pause()
-        st.adapt_hint = self._tuner.hint if self._tuner.enabled else ""
-        if self.on_update is not None:
-            self.on_update(st)
+        with self._emit_lock:
+            st = self.state
+            st.tune_hop_sec = self._live_hop()
+            st.tune_pause_sec = self._live_pause()
+            st.adapt_hint = self._tuner.hint if self._tuner.enabled else ""
+            if self.on_update is not None:
+                self.on_update(st)

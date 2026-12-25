@@ -214,7 +214,6 @@ class LiveTranscript:
         self._force = True
         self._title = ""
         self._detail = ""
-        self._rows = 16
 
     def banner(self, title: str, detail: str) -> None:
         self._title = title
@@ -391,14 +390,13 @@ class LiveTranscript:
             box_bot(),
             f" {GRAY}Ctrl+C stop{RESET}   {GRAY}pause ~{pause:.1f}s to commit · LAST is the live line, tail seals in the background{RESET}",
         ]
-        self._rows = len(out)
+        notice = getattr(st, "notice", "")
+        if notice:
+            out.append(f" {RED}{notice[: w - 2]}{RESET}")
         sys.stdout.write(HOME + CLEAR)
         sys.stdout.write("\n".join(out))
         sys.stdout.write("\n")
         sys.stdout.flush()
-
-    def newline(self) -> None:
-        self.close()
 
     def close(self, final: str = "") -> None:
         if self._started:

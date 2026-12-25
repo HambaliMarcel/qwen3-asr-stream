@@ -25,6 +25,11 @@ class EnergyVAD:
             return 0.0
         return float(np.sqrt(np.mean(np.square(pcm), dtype=np.float32)))
 
+    def would_be_speech(self, pcm: np.ndarray) -> bool:
+        """Same threshold as is_speech(), without moving the noise floor."""
+        level = self.rms(pcm)
+        return level >= max(self.abs_silence, self.min_rms, self.noise_rms * self.speech_ratio)
+
     def is_speech(self, pcm: np.ndarray) -> bool:
         level = self.rms(pcm)
         # Only a muted / digital-zero clip is absolute hush. Quiet speech on

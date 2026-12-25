@@ -169,7 +169,3 @@ def analyze(pcm16k: np.ndarray, min_rms: float = 0.008) -> SoundHint:
         label = "suara non-bicara?"
         category = "noise"
     return SoundHint(False, category, label, confidence)
-
-
-def should_skip_asr(hint: SoundHint, min_confidence: float = 0.62) -> bool:
-    return (not hint.is_speech) and hint.category != "silence" and hint.confidence >= min_confidence
