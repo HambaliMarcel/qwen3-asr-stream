@@ -1,4 +1,4 @@
-"""Lightweight adaptive energy VAD — no extra native deps."""
+"""Lightweight adaptive energy VAD, no extra native deps."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ class EnergyVAD:
     def is_speech(self, pcm: np.ndarray) -> bool:
         level = self.rms(pcm)
         # Only a muted / digital-zero clip is absolute hush. Quiet speech on
-        # a Windows mic often sits around 0.004–0.012 RMS — that must pass.
+        # a Windows mic often sits around 0.004 to 0.012 RMS, and that must pass.
         if level < self.abs_silence:
             if self._primed:
                 self.noise_rms = (

@@ -204,7 +204,7 @@ def _same_line(prev: str, new: str) -> bool:
 
 
 class SttPublisher:
-    """Map StreamingAsr on_update → live/commit/sound JSONL events."""
+    """Map StreamingAsr on_update to live/commit/sound JSONL events."""
 
     def __init__(self, hub: JsonlHub, ui: Optional[LiveTranscript] = None):
         self.hub = hub

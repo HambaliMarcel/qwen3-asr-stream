@@ -71,7 +71,7 @@ class RuntimeTuner:
         if not self.enabled or result is None:
             return
         self._decode_count += 1
-        # First GPU pass is CUDA/graph warmup — do not steer hop from it.
+        # First GPU pass is CUDA/graph warmup, do not steer hop from it.
         if self._decode_count == 1:
             self._refresh_hint()
             return

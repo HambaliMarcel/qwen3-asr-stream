@@ -1,4 +1,4 @@
-"""PANNs CNN6 AudioSet event tagger — CPU-only, lazy-loaded."""
+"""PANNs CNN6 AudioSet event tagger, CPU-only and lazy-loaded."""
 
 from __future__ import annotations
 

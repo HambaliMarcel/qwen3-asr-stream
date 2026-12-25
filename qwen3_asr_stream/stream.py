@@ -3,7 +3,7 @@
 Official references
 - SDK (`qwen_asr/inference/qwen3_asr.py`):
     chunk_size_sec=2.0, unfixed_chunk_num=2, unfixed_token_num=5
-    force_language → assistant prefill `language X<asr_text>` (text-only)
+    force_language -> assistant prefill `language X<asr_text>` (text-only)
 - Paper (arXiv:2601.21337 §streaming): 2 s chunks, 5-token fallback,
     last 4 chunks unfixed
 - LID is evaluated on full utterances, not 400 ms slices. Guessing on
@@ -234,7 +234,7 @@ class StreamingAsr(SealingMixin, SoundTagMixin, LanguageMixin):
                 st.window_end = self._pos
         elif st.speech_seen and not st.silence_flushed:
             # Breath gap confirmed. Decode the leftover once (it holds the end
-            # of the last word) and then stop feeding silence to the GPU —
+            # of the last word) and then stop feeding silence to the GPU:
             # silence hops only re-emit the line and stall the mic loop.
             st.silence_flushed = True
             self._flush_buffer_decode()
@@ -272,7 +272,7 @@ class StreamingAsr(SealingMixin, SoundTagMixin, LanguageMixin):
                 unlock = bool(self.cfg.unlock_on_utterance) and not self.cfg.language
                 self.reset_utterance(unlock=unlock)
             elif st.silence_sec >= commit_after + 0.6:
-                # False VAD start (hush decoded as language none) — drop it.
+                # False VAD start (hush decoded as language none), drop it.
                 unlock = bool(self.cfg.unlock_on_utterance) and not self.cfg.language
                 self.reset_utterance(unlock=unlock)
             self._emit()
@@ -381,8 +381,8 @@ class StreamingAsr(SealingMixin, SoundTagMixin, LanguageMixin):
             if not clean.strip() or not has_lexical_speech(clean):
                 return
             if prefix and len(clean) < len(prev_clean) and prev_clean.startswith(clean):
-                # First streamed delta is just the rolled-back prefill —
-                # repainting it would make the last words blink every hop.
+                # First streamed delta is just the rolled-back prefill.
+                # Repainting it would make the last words blink every hop.
                 return
             st.sound_label = ""
             if not force:
@@ -421,7 +421,7 @@ class StreamingAsr(SealingMixin, SoundTagMixin, LanguageMixin):
         _, clean = parse_asr_output(result.text, user_language=force or None)
         clean, looped = collapse_loops(clean)
         if looped:
-            # Decoder spiral ("black on black on …"). Keep the words before the
+            # Decoder spiral ("black on black on ..."). Keep the words before the
             # loop, drop the audio that produced it, and start a fresh window
             # so the continuation prefill cannot carry the loop forward.
             st.loop_hits += 1

@@ -151,7 +151,7 @@ class StreamState:
     silence_sec: float = 0.0
     silence_flushed: bool = False
     # Audio-time since the last speech frame (unlike silence_sec, not gated by
-    # the syllable hangover) — drives LIVE→LAST batching at breath gaps.
+    # the syllable hangover). It drives the step from LIVE to LAST at breath gaps.
     gap_sec: float = 0.0
     # Language tag the model itself emitted for the current window; used to
     # keep the continuation prefill in the model's own format.
@@ -177,7 +177,7 @@ class StreamState:
     adapt_hint: str = ""
     tune_hop_sec: float = 0.0
     tune_pause_sec: float = 0.0
-    # Decoder spirals ("black on black on …") caught and cut this session.
+    # Decoder spirals ("black on black on ...") caught and cut this session.
     loop_hits: int = 0
 
     @property

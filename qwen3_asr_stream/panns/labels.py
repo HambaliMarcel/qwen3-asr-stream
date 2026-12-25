@@ -1,4 +1,4 @@
-"""AudioSet class labels (527) — index matches PANNs CNN6 output."""
+"""AudioSet class labels (527). The index matches PANNs CNN6 output."""
 
 AUDIOSET_LABELS: tuple[str, ...] = (
     "Speech",

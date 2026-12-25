@@ -203,9 +203,9 @@ def _loop_norm(word: str) -> str:
 
 
 def collapse_loops(text: str, keep: int = 2, min_repeats: int = _LOOP_MIN_REPEATS) -> tuple[str, bool]:
-    """Cut a runaway decoder loop ("black on black on black on …").
+    """Cut a runaway decoder loop ("black on black on black on ...").
 
-    Spoken hooks repeated 2–3 times are kept. Only a word n-gram that repeats
+    Spoken hooks repeated 2 to 3 times are kept. Only a word n-gram that repeats
     `min_repeats`+ times back-to-back is collapsed to `keep` copies. Returns
     (text, looped).
     """
@@ -300,7 +300,7 @@ def stitch_transcript(prev: str, new: str) -> str:
     if ov and len(nw) <= max(8, len(pw) // 2):
         return detect_and_fix_repetitions(" ".join(pw + nw[ov:]))
 
-    # Latest full-window hypothesis wins. Never glue on a 1–2 word overlap
+    # Latest full-window hypothesis wins. Never glue on a 1 or 2 word overlap
     # (rap repeats those hooks constantly).
     return new
 
@@ -309,7 +309,7 @@ def join_segments(head: str, tail: str) -> str:
     """Append a finished LIVE window onto the LAST paragraph.
 
     Windows never share audio, so this is a plain join: a repeated hook line
-    ("no love… no love…") is real speech, not an echo to dedupe.
+    ("no love... no love...") is real speech, not an echo to dedupe.
     """
     head = (head or "").strip()
     tail = (tail or "").strip()
@@ -321,7 +321,7 @@ def join_segments(head: str, tail: str) -> str:
 
 
 def prefer_transcript(prev: str, new: str) -> str:
-    """Pick the better of two full-window hypotheses — never concatenate.
+    """Pick the better of two full-window hypotheses, never concatenate.
 
     Keep `prev` only when `new` looks truncated (seal/max_tokens cut the line).
     """

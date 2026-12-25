@@ -250,7 +250,7 @@ def run_model(cfg: dict, model: dict, clips: list[dict]) -> dict:
     host = cfg.get("bench_host", "127.0.0.1")
     port = int(cfg["bench_port"])
     if port_open(host, port):
-        raise RuntimeError(f"bench port {port} already in use — not touching it")
+        raise RuntimeError(f"bench port {port} already in use, not touching it")
     print(f"\n== {model['label']}  :{port}")
     proc = start_bench_server(cfg, model["path"])
     client = LlamaAsrClient(f"http://{host}:{port}", timeout=180.0)
@@ -386,8 +386,8 @@ def write_markdown(cmp: dict) -> str:
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for s in cmp["summaries"]:
-        er = "—" if s["avg_error_rate"] is None else f"{100 * s['avg_error_rate']:.1f}%"
-        lid = f"{s['lid_correct']}/{s['lid_n']}" if s["lid_n"] else "—"
+        er = "-" if s["avg_error_rate"] is None else f"{100 * s['avg_error_rate']:.1f}%"
+        lid = f"{s['lid_correct']}/{s['lid_n']}" if s["lid_n"] else "-"
         lines.append(
             f"| {s['label']} | {s['bytes_gb']:.2f} GB | {s['load_s']:.1f}s | "
             f"{s['avg_latency_ms']:.0f} ms | {s['avg_rtf']:.2f} | {er} | {lid} |"

@@ -209,8 +209,8 @@ class LlamaAsrClient:
 
         `raw_prefix` is the fixed text the model must continue (official
         streaming). `prefill_language` is the tag the model itself emitted for
-        this window — it keeps the prefill in the model's own output format
-        (`language X<asr_text>…`) so it continues instead of restarting the
+        this window. It keeps the prefill in the model's own output format
+        (`language X<asr_text>...`) so it continues instead of restarting the
         line. It is not a user-forced language: `force_language` is.
         """
         wav = pcm_to_wav_bytes(pcm, SAMPLE_RATE)

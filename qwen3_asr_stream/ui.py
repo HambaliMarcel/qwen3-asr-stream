@@ -113,7 +113,7 @@ def _pad_row(inner: str, width: int) -> str:
 
 
 def _wrap(text: str, width: int, limit: int) -> list[str]:
-    """Wrap to `limit` rows, keeping the *tail* — newest words stay visible."""
+    """Wrap to `limit` rows, keeping the *tail*, so the newest words stay visible."""
     if not text:
         return [""] * max(1, limit)
     lines: list[str] = []
@@ -138,7 +138,7 @@ def _wrap(text: str, width: int, limit: int) -> list[str]:
 
 
 def _meter(level: float, width: int = 16) -> str:
-    # Typical speech RMS is ~0.02–0.2
+    # Typical speech RMS is ~0.02 to 0.2
     norm = max(0.0, min(1.0, (level - 0.004) / 0.12))
     filled = int(round(norm * (width - 1)))
     cells = []
@@ -178,14 +178,14 @@ def _paint_words(stable: str, live: str, empty_hint: str = "listening…") -> st
 
 def _split_stable_live(committed: str, unfixed: str, prev_unfixed: str) -> tuple[str, str]:
     # LIVE shows only the current window. Text already batched into LAST
-    # (`committed`) must never be repainted here — that is the LIVE == LAST echo.
+    # (`committed`) must never be repainted here, that is the LIVE == LAST echo.
     text = unfixed or ""
     committed = committed or ""
     if not text:
         return "", ""
     if committed and text.startswith(committed):
         return committed, text[len(committed) :].lstrip()
-    # Common prefix with the previous paint — already-shown words go stable.
+    # Common prefix with the previous paint: already-shown words go stable.
     n = 0
     limit = min(len(prev_unfixed), len(text))
     while n < limit and prev_unfixed[n] == text[n]:
@@ -296,7 +296,7 @@ class LiveTranscript:
 
         lid = st.language_status
         mix = merge_languages(st.utterance_langs) if st.utterance_langs else (st.language or "")
-        shown = mix or st.locked_language or st.language or "—"
+        shown = mix or st.locked_language or st.language or "-"
         if getattr(st, "refining", False) or lid == "refining":
             lang = f"{YELLOW_B}SEAL{RESET} {WHITE}{shown}{RESET}"
         elif lid == "forced":
@@ -306,7 +306,7 @@ class LiveTranscript:
         elif lid == "mix":
             lang = f"{CYAN_B}MIX{RESET} {WHITE}{shown}{RESET}"
         elif lid == "confirming":
-            votes = " → ".join(st.lid_votes[-3:]) or shown
+            votes = " > ".join(st.lid_votes[-3:]) or shown
             lang = f"{YELLOW_B}CONFIRM{RESET} {WHITE}{votes}{RESET}"
         elif lid == "guessing":
             lang = f"{YELLOW}LID{RESET} {WHITE}{shown}{RESET}"
@@ -318,10 +318,10 @@ class LiveTranscript:
         seen = ", ".join(st.languages_seen[-5:]) if st.languages_seen else "Indo+English+… in one line"
         hop_sec = getattr(st, "tune_hop_sec", 0.0) or st.cfg.hop_sec
         hop = f"{int(hop_sec * 1000)}ms"
-        lat = f"{st.last.latency_ms:.0f}ms" if st.last else "—"
-        rtf = f"{st.last.rtf:.2f}×" if st.last else "—"
+        lat = f"{st.last.latency_ms:.0f}ms" if st.last else "-"
+        rtf = f"{st.last.rtf:.2f}×" if st.last else "-"
         acc = f"{st.audio_accum.size / 16000.0:.1f}s"
-        dec = f"{st.last.audio_sec:.1f}s" if st.last else "—"
+        dec = f"{st.last.audio_sec:.1f}s" if st.last else "-"
         loops = int(getattr(st, "loop_hits", 0) or 0)
 
         top = (
