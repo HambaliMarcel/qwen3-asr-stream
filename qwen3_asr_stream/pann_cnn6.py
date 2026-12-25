@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import pickle
+import shutil
+import types
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +20,13 @@ CHECKPOINT_URL = (
     "https://zenodo.org/record/3987831/files/Cnn6_mAP%3D0.343.pth?download=1"
 )
 CHECKPOINT_NAME = "Cnn6_mAP=0.343.pth"
+CHECKPOINT_SIZE = 23698321
+CHECKPOINT_SHA256 = "8a17541944f2623a2a0164e072ac2f915dcedca99968083cc44bfbc7eb682275"
+DOWNLOAD_TIMEOUT_SEC = 30.0
+# Everything the checkpoint's pickle needs to build its tensors.
+_PICKLE_GLOBALS = frozenset(
+    {("collections", "OrderedDict"), ("torch._utils", "_rebuild_tensor_v2")}
+)
 MODEL_SR = 32000
 MIN_SEC = 0.8
 MAX_SEC = 10.0
@@ -66,13 +77,6 @@ COMPANION_LABELS = frozenset(
         "Soundtrack music",
         "Pop music",
         "Electronic music",
-        "Speech",
-        "Conversation",
-        "Male speech, man speaking",
-        "Female speech, woman speaking",
-        "Child speech, kid speaking",
-        "Narration, monologue",
-        "Whispering",
     }
 )
 
@@ -113,7 +117,6 @@ class EventTag:
 def pann_available() -> bool:
     try:
         import torch  # noqa: F401
-        from torchlibrosa.stft import Spectrogram  # noqa: F401
 
         return True
     except ImportError:
@@ -128,6 +131,51 @@ def _cache_dir() -> Path:
     path = Path(base) / "panns"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _checkpoint_ok(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size != CHECKPOINT_SIZE:
+        return False
+    with open(path, "rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest() == CHECKPOINT_SHA256
+
+
+def _fetch_checkpoint(path: Path) -> None:
+    """Make `path` the pinned checkpoint, downloading it through a .part file."""
+    if _checkpoint_ok(path):
+        return
+    print(f"Downloading PANNs CNN6 (~24 MB) to {path} ...")
+    part = path.with_name(path.name + ".part")
+    with urllib.request.urlopen(CHECKPOINT_URL, timeout=DOWNLOAD_TIMEOUT_SEC) as resp:
+        with open(part, "wb") as fh:
+            shutil.copyfileobj(resp, fh)
+    if not _checkpoint_ok(part):
+        part.unlink()
+        raise RuntimeError("PANNs checkpoint download does not match the expected size and SHA-256")
+    os.replace(part, path)
+
+
+class _CheckpointUnpickler(pickle.Unpickler):
+    def find_class(self, module: str, name: str):
+        if (module, name) not in _PICKLE_GLOBALS:
+            raise pickle.UnpicklingError(f"checkpoint asks for {module}.{name}")
+        return super().find_class(module, name)
+
+
+def _load_checkpoint(path: Path) -> dict:
+    """torch.load that can only build tensors and dicts.
+
+    weights_only=True refuses this file's pre-1.6 torch format outright, so
+    the same restriction is applied with an allow-list unpickler.
+    """
+    import torch
+
+    restricted = types.SimpleNamespace(
+        __name__="restricted_pickle",
+        Unpickler=_CheckpointUnpickler,
+        load=lambda fh, **kw: _CheckpointUnpickler(fh, **kw).load(),
+    )
+    return torch.load(path, map_location="cpu", weights_only=False, pickle_module=restricted)
 
 
 def _resample_16k_to_32k(pcm16k: np.ndarray) -> np.ndarray:
@@ -170,6 +218,10 @@ def _short_label(name: str) -> str:
         "Music": "musik",
         "Song": "lagu",
         "Singing": "nyanyian",
+        "Male singing": "nyanyian",
+        "Female singing": "nyanyian",
+        "Child singing": "nyanyian",
+        "Synthetic singing": "nyanyian",
         "Laughter": "tawa",
         "Knock": "ketukan",
         "Tap": "ketukan",
@@ -205,16 +257,11 @@ class PannCnn6Tagger:
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
-        import torch
-
         from .panns.cnn6_model import Cnn6
-        from .panns.labels import AUDIOSET_LABELS, SPEECH_LABELS
+        from .panns.labels import AUDIOSET_LABELS
 
-        self._speech_labels = SPEECH_LABELS
         ckpt_path = _cache_dir() / CHECKPOINT_NAME
-        if not ckpt_path.is_file():
-            print(f"Downloading PANNs CNN6 (~24 MB) to {ckpt_path} ...")
-            urllib.request.urlretrieve(CHECKPOINT_URL, ckpt_path)
+        _fetch_checkpoint(ckpt_path)
 
         self._labels = AUDIOSET_LABELS
         model = Cnn6(
@@ -226,8 +273,7 @@ class PannCnn6Tagger:
             fmax=14000,
             classes_num=len(self._labels),
         )
-        checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        model.load_state_dict(checkpoint["model"])
+        model.load_pretrained(_load_checkpoint(ckpt_path)["model"])
         model.eval()
         self._model = model
 
@@ -274,7 +320,8 @@ class PannCnn6Tagger:
         for i in order:
             name = self._labels[int(i)]
             score = float(out[int(i)])
-            if name in IGNORE_LABELS or name in SPEECH_LABELS:
+            # Singing counts as speech above, but is still a tag worth showing.
+            if name in IGNORE_LABELS or (name in SPEECH_LABELS and name not in COMPANION_LABELS):
                 continue
             if score > best_score:
                 best_name = name

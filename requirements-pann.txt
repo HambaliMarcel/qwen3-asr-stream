@@ -1,6 +1,5 @@
 # Optional: PANNs CNN6 AudioSet event tagging (CPU-only at runtime).
 # Install: pip install -r requirements-pann.txt
-torch>=2.0
-torchlibrosa>=0.1.0
+torch>=2.13
 # Anti-aliased 16 kHz <-> 32 kHz resampling for the PANNs front-end.
-scipy>=1.10
+scipy>=1.18
