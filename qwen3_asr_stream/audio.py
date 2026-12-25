@@ -6,6 +6,7 @@ import io
 import queue
 import threading
 import wave
+from math import gcd
 from typing import Optional
 
 import numpy as np
@@ -40,6 +41,48 @@ def resample_16k(audio: np.ndarray, sr: int) -> np.ndarray:
         old_idx = np.linspace(0.0, 1.0, x.size, endpoint=False)
         new_idx = np.linspace(0.0, 1.0, n, endpoint=False)
         return np.interp(new_idx, old_idx, x).astype(np.float32)
+
+
+class StreamResampler:
+    """Block-by-block resampling to 16 kHz with no seam between blocks.
+
+    Output is held back until the filter has the input it needs on both
+    sides, so the result equals resampling the whole signal at once.
+    """
+
+    def __init__(self, sr: int):
+        g = gcd(int(sr), SAMPLE_RATE)
+        self.up = SAMPLE_RATE // g
+        self.down = int(sr) // g
+        try:
+            from scipy.signal import resample_poly
+        except ImportError:
+            resample_poly = None
+        self._poly = resample_poly
+        # resample_poly's filter reaches 10 * max(up, down) upsampled samples.
+        self._margin = 10 * max(self.up, self.down) // self.up + 2
+        self._buf = np.zeros((0,), dtype=np.float32)
+        self._start = 0  # input position of _buf[0], a multiple of down
+        self._out = 0  # output samples returned so far
+
+    def push(self, block: np.ndarray) -> np.ndarray:
+        self._buf = np.concatenate([self._buf, to_mono(block)])
+        end = self._start + self._buf.size
+        ready = max(self._out, (end - self._margin) * self.up // self.down)
+        if ready == self._out:
+            return np.zeros((0,), dtype=np.float32)
+        if self._poly is not None:
+            offset = self._start * self.up // self.down
+            out = self._poly(self._buf, self.up, self.down)[self._out - offset : ready - offset]
+        else:
+            at = np.arange(self._out, ready) * (self.down / self.up) - self._start
+            out = np.interp(at, np.arange(self._buf.size), self._buf)
+        self._out = ready
+        keep = max(0, ready * self.down // self.up - self._margin) // self.down * self.down
+        if keep > self._start:
+            self._buf = self._buf[keep - self._start :]
+            self._start = keep
+        return out.astype(np.float32)
 
 
 def float_pcm(audio: np.ndarray) -> np.ndarray:
@@ -94,6 +137,7 @@ class MicStream:
         self._q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._stream = None
         self._in_sr = SAMPLE_RATE
+        self._resampler: Optional[StreamResampler] = None
         self._lock = threading.Lock()
         self._dropped = 0
 
@@ -109,13 +153,12 @@ class MicStream:
             self._in_sr = SAMPLE_RATE
         except Exception:
             self._in_sr = native_sr
+        self._resampler = None if self._in_sr == SAMPLE_RATE else StreamResampler(self._in_sr)
 
         blocksize = max(64, int(self._in_sr * self.block_ms / 1000.0))
 
         def callback(indata, frames, time_info, status):  # noqa: ARG001
             x = np.asarray(indata[:, 0] if indata.ndim > 1 else indata, dtype=np.float32).copy()
-            if self._in_sr != SAMPLE_RATE:
-                x = resample_16k(x, self._in_sr)
             try:
                 self._q.put_nowait(x)
             except queue.Full:
@@ -139,11 +182,15 @@ class MicStream:
         )
         self._stream.start()
 
+    def _to_16k(self, block: np.ndarray) -> np.ndarray:
+        return block if self._resampler is None else self._resampler.push(block)
+
     def read(self, timeout: float = 0.2) -> np.ndarray:
         try:
-            return self._q.get(timeout=timeout)
+            block = self._q.get(timeout=timeout)
         except queue.Empty:
             return np.zeros((0,), dtype=np.float32)
+        return self._to_16k(block)
 
     def drain(self) -> np.ndarray:
         chunks: list[np.ndarray] = []
@@ -154,7 +201,7 @@ class MicStream:
                 break
         if not chunks:
             return np.zeros((0,), dtype=np.float32)
-        return np.concatenate(chunks, axis=0)
+        return self._to_16k(np.concatenate(chunks, axis=0))
 
     def stop(self) -> None:
         if self._stream is not None:
