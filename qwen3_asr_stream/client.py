@@ -40,7 +40,6 @@ class DecodeResult:
     text: str
     latency_ms: float
     audio_sec: float
-    tokens: int = 0
 
     @property
     def rtf(self) -> float:
@@ -303,36 +302,33 @@ class LlamaAsrClient:
         pieces: list[str] = []
         try:
             with urlopen(req, timeout=self.timeout) as resp:
-                buf = ""
+                # SSE is line based; a sized read() would wait to fill its buffer.
                 while True:
-                    chunk = resp.read(256)
-                    if not chunk:
+                    raw = resp.readline()
+                    if not raw:
                         break
-                    buf += chunk.decode("utf-8", errors="replace")
-                    while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
-                        line = line.strip()
-                        if not line.startswith("data:"):
-                            continue
-                        payload_s = line[5:].strip()
-                        if payload_s == "[DONE]":
-                            return "".join(pieces)
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    payload_s = line[5:].strip()
+                    if payload_s == "[DONE]":
+                        return "".join(pieces)
+                    try:
+                        evt = json.loads(payload_s)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = (choices[0].get("delta") or {}).get("content") or ""
+                    if delta:
+                        pieces.append(delta)
                         try:
-                            evt = json.loads(payload_s)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = evt.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = (choices[0].get("delta") or {}).get("content") or ""
-                        if delta:
-                            pieces.append(delta)
-                            try:
-                                on_partial("".join(pieces))
-                            except StopDecode:
-                                # Closing the response cancels the server-side
-                                # decode, so a loop stops costing GPU time now.
-                                return "".join(pieces)
+                            on_partial("".join(pieces))
+                        except StopDecode:
+                            # Closing the response cancels the server-side
+                            # decode, so a loop stops costing GPU time now.
+                            return "".join(pieces)
         except HTTPError as e:
             body = e.read().decode("utf-8", errors="replace")
             raise LlamaServerError(f"/v1/chat/completions HTTP {e.code}: {body[:800]}") from e
